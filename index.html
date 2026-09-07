@@ -197,6 +197,24 @@
 <!-- Products View (ADMIN ONLY) -->
 <div id="productsView" class="unified-section">
     <h6 class="mb-3 role-admin" style="display:none"><i class="bi bi-box-seam"></i> Manage Products</h6>
+
+    <!-- AI BARCODE STOCK-IN -->
+    <div class="card-modern role-admin barcode-container" style="display:none">
+        <div class="d-flex align-items-center gap-2">
+            <i class="bi bi-upc-scan fs-4 text-success"></i>
+            <input
+                id="stockBarcodeInput"
+                class="form-control barcode-input-lg"
+                placeholder="Scan barcode-ka alaabta halkan..."
+                autocomplete="off"
+            >
+            <button class="btn-secondary" type="button" onclick="clearStockBarcodeInput()">Clear</button>
+        </div>
+        <small class="text-muted">AI-gu wuu baaraa barcode-ka, magaca alaabta wuu helayaa, waana ku daraya table-ka si otomaatig ah. Mar hore haddii uu jiro, Qty +1 ayaa la sameynayaa.</small>
+        <div id="stockScanResult" class="mt-3"></div>
+        <div id="stockScanHistory" class="mt-2" style="max-height:180px;overflow:auto;"></div>
+    </div>
+
     <form id="productForm" class="row g-2 mb-3 role-admin" style="display:none">
         <input type="hidden" id="editProductId">
         <div class="col-md-3"><input id="pName" class="form-control" placeholder="Product Name" required maxlength="100"></div>
@@ -1269,6 +1287,118 @@ function printBarcode(productId) {
     printWindow.document.close();
 }
 
+// ==================== AI BARCODE STOCK-IN (Products / Admin) ====================
+// Barcode Scanner -> AI (database bilaash ah) -> Products Table -> Save Automatic
+async function lookupBarcodeProduct(barcode) {
+    try {
+        const res = await fetch(`https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(barcode)}.json`);
+        const data = await res.json();
+        if (data && data.status === 1 && data.product) {
+            const name = data.product.product_name || data.product.product_name_en || data.product.generic_name || '';
+            const brand = data.product.brands || '';
+            if (name && name.trim()) {
+                return brand ? `${name.trim()} (${brand.split(',')[0].trim()})` : name.trim();
+            }
+        }
+        return null;
+    } catch (err) {
+        console.error('Barcode lookup failed:', err);
+        return null;
+    }
+}
+
+function addStockScanHistory(name, qty, barcode) {
+    const history = document.getElementById('stockScanHistory');
+    if (!history) return;
+    const row = document.createElement('div');
+    row.style.cssText = 'padding:6px 10px;border-bottom:1px solid #f0f0f0;font-size:0.85rem;';
+    row.innerHTML = `<strong>${sanitizeInput(name)}</strong> — Qty: ${qty} <span class="text-muted">(${sanitizeInput(barcode)})</span> <span class="text-muted" style="float:right;">${new Date().toLocaleTimeString()}</span>`;
+    history.prepend(row);
+}
+
+async function handleStockInBarcode(rawBarcode) {
+    const barcode = (rawBarcode || '').trim();
+    if (!barcode) return;
+
+    const input = document.getElementById('stockBarcodeInput');
+    const resultBox = document.getElementById('stockScanResult');
+    if (input) input.disabled = true;
+    if (resultBox) resultBox.innerHTML = `<div class="alert" style="background:#e7f3ff;color:#004085;">🔎 AI-gu wuu baarayaa barcode-ka ${sanitizeInput(barcode)}...</div>`;
+
+    const products = loadData(CONFIG.STORAGE_KEYS.PRODUCTS);
+    const existing = products.find(p => p.sku && p.sku.toLowerCase() === barcode.toLowerCase());
+
+    if (existing) {
+        existing.qty = (existing.qty || 0) + 1;
+        if (saveData(CONFIG.STORAGE_KEYS.PRODUCTS, products)) {
+            if (resultBox) resultBox.innerHTML = `<div class="alert alert-success">${sanitizeInput(existing.name)} — Qty: ${existing.qty} ✅</div>`;
+            addStockScanHistory(existing.name, existing.qty, barcode);
+            renderProductsTable(document.getElementById('filterProd') ? document.getElementById('filterProd').value : '');
+        }
+        if (input) { input.disabled = false; input.value = ''; input.focus(); }
+        return;
+    }
+
+    // Alaabtan barcode-keeda wali kuma jiro table-ka -> AI/database bilaash ah ha ka baaro
+    const foundName = await lookupBarcodeProduct(barcode);
+
+    if (foundName) {
+        const newProduct = { id: generateId('PROD'), name: foundName, price: 0, cost: 0, sku: barcode, qty: 1, low: 10 };
+        products.push(newProduct);
+        if (saveData(CONFIG.STORAGE_KEYS.PRODUCTS, products)) {
+            if (resultBox) resultBox.innerHTML = `<div class="alert alert-success">✨ AI wuu helay: <strong>${sanitizeInput(foundName)}</strong> — Qty: 1 ✅<br><small class="text-muted">Fadlan gali qiimaha (Price/Cost) gudaha table-ka hoose marka aad heshid fursad.</small></div>`;
+            addStockScanHistory(foundName, 1, barcode);
+            renderProductsTable(document.getElementById('filterProd') ? document.getElementById('filterProd').value : '');
+        }
+        if (input) { input.disabled = false; input.value = ''; input.focus(); }
+        return;
+    }
+
+    // Database bilaashka ahna lama helin -> admin-ka magac ha ka waydiiyo (mar keliya)
+    if (input) input.disabled = false;
+    const { value: manualName } = await Swal.fire({
+        title: 'Alaab aan la aqoonsan',
+        html: `Barcode <b>${sanitizeInput(barcode)}</b> database-ka bilaashka ah lagama helin.<br>Fadlan geli magaca alaabta:`,
+        input: 'text',
+        inputPlaceholder: 'Magaca alaabta...',
+        showCancelButton: true,
+        confirmButtonText: 'Keydi',
+        cancelButtonText: 'Jooji'
+    });
+
+    if (manualName && manualName.trim()) {
+        const cleanName = sanitizeInput(manualName.trim(), 100);
+        const newProduct = { id: generateId('PROD'), name: cleanName, price: 0, cost: 0, sku: barcode, qty: 1, low: 10 };
+        products.push(newProduct);
+        if (saveData(CONFIG.STORAGE_KEYS.PRODUCTS, products)) {
+            if (resultBox) resultBox.innerHTML = `<div class="alert alert-success">${cleanName} — Qty: 1 ✅ (magac gacanta lagu geliyay)</div>`;
+            addStockScanHistory(cleanName, 1, barcode);
+            renderProductsTable(document.getElementById('filterProd') ? document.getElementById('filterProd').value : '');
+        }
+    } else if (resultBox) {
+        resultBox.innerHTML = `<div class="alert alert-danger">Lama kaydin — barcode: ${sanitizeInput(barcode)}</div>`;
+    }
+
+    if (input) { input.value = ''; input.focus(); }
+}
+
+function clearStockBarcodeInput() {
+    const input = document.getElementById('stockBarcodeInput');
+    if (input) { input.value = ''; input.focus(); }
+}
+
+function processStockBarcodeScanner() {
+    const input = document.getElementById('stockBarcodeInput');
+    if (!input || input.dataset.bound) return;
+    input.dataset.bound = '1';
+    input.addEventListener('keypress', function(e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            handleStockInBarcode(e.target.value);
+        }
+    });
+}
+
 // ==================== PRODUCTS (ADMIN ONLY) ====================
 function renderProducts() {
     if (currentUser.role !== CONFIG.ROLES.ADMIN) {
@@ -1284,6 +1414,15 @@ function renderProducts() {
     document.getElementById('pDiscValue').value = '';
     document.getElementById('filterProd').value = '';
     renderProductsTable();
+    processStockBarcodeScanner();
+    const stockInput = document.getElementById('stockBarcodeInput');
+    if (stockInput) {
+        const historyBox = document.getElementById('stockScanHistory');
+        if (historyBox) historyBox.innerHTML = '';
+        const resultBox = document.getElementById('stockScanResult');
+        if (resultBox) resultBox.innerHTML = '';
+        setTimeout(() => stockInput.focus(), 100);
+    }
 }
 
 function renderProductsTable(filter = '') {
